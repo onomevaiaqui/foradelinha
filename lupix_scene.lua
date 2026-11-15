@@ -16,7 +16,24 @@ function Scene.draw(scene, camera_x, camera_y)
         math.floor(camera_y * (entity.parallax_y or 1)))
       if entity.tilemap then
         for _, layer in ipairs(entity.tilemap.layer_order or {}) do
-          ui.map(entity.tilemap[layer.name], entity.x, entity.y)
+          local tilemap = entity.tilemap
+          local data = tilemap[layer.name]
+          if data and data.chunks then
+            local origin_x, origin_y = entity.x or 0, entity.y or 0
+            local camera_x = math.floor((camera_x or 0) * (entity.parallax_x or 1))
+            local camera_y = math.floor((camera_y or 0) * (entity.parallax_y or 1))
+            for _, chunk in ipairs(data.chunks) do
+              local left = origin_x + chunk.x - camera_x
+              local top = origin_y + chunk.y - camera_y
+              local right = left + chunk.width * tilemap.metadata.tile_size
+              local bottom = top + chunk.height * tilemap.metadata.tile_size
+              if right > 0 and bottom > 0 and left < 480 and top < 270 then
+                ui.map(chunk.data, origin_x + chunk.x, origin_y + chunk.y)
+              end
+            end
+          elseif data then
+            ui.map(data, entity.x or 0, entity.y or 0)
+          end
         end
       end
       if entity.sprite then

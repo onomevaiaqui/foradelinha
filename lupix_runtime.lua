@@ -3,18 +3,17 @@ local Scene = require "lupix_scene"
 local Runtime = {}
 local current_scene, entry_script, transition_data
 local frame_scripts = {}
+local ready_scripts = setmetatable({}, { __mode = "k" })
+local run_entity_ready_callbacks
+local focused_ui_id = nil
 local camera_x, camera_y = 0, 0
 local camera_initialized = false
 local camera_manual = false
-local diagnostic_frame_logged = false
-local diagnostic_draw_logged = false
-local diagnostic_map_calls, diagnostic_sprite_hits = 0, 0
-local function diagnostic_log(message)
-  if ui and type(ui.log) == "function" then pcall(ui.log, "[LUPIX] " .. tostring(message)) end
-end
 world = { entities = {}, maps = {} }
 input = {}
 animation = {}
+-- Keep Preview watch calls source-compatible; the console has no debugger UI.
+debugger = { watch = function(name, value) end }
 camera = {}
 function camera.visible_size() return 480, 270 end
 scene = {}
@@ -62,11 +61,28 @@ function camera.set(x, y)
 end
 ui.sprite = function(path, x, y, flip)
   local sprite = find_sprite(path)
-  if sprite then ui.spr(sprite, x, y, flip or false) end
+  if not sprite then error("ui.sprite: sprite ausente: " .. tostring(path)) end
+  ui.spr(sprite, x, y, flip or false)
 end
 ui.sprite_region = function(path, sx, sy, sw, sh, x, y, w, h, flip)
   local sprite = find_sprite(path)
-  if sprite then ui.spr(sprite, x, y, flip or false) end
+  if not sprite then error("ui.sprite_region: sprite ausente: " .. tostring(path)) end
+  -- The Lupi SDK only draws a whole sprite via ui.spr. Arbitrary
+  -- source rectangles and scaling exist in Preview, not on device.
+  -- Animation exports are already one cropped PNG per pose, so
+  -- their valid calls have a full-image source rectangle here.
+  local source_width, source_height = tonumber(sprite.width), tonumber(sprite.height)
+  if not source_width or not source_height then
+    error("ui.sprite_region: dimensoes do sprite indisponiveis: " .. tostring(path))
+  end
+  sx, sy = tonumber(sx) or 0, tonumber(sy) or 0
+  sw, sh = tonumber(sw) or source_width, tonumber(sh) or source_height
+  w, h = tonumber(w) or sw, tonumber(h) or sh
+  if sx ~= 0 or sy ~= 0 or sw ~= source_width or sh ~= source_height
+    or w ~= source_width or h ~= source_height then
+    error("Lupi nao suporta recorte ou escala arbitraria em ui.sprite_region; use um PNG ja recortado. Quadros do recurso de animacao sao preparados automaticamente.")
+  end
+  ui.spr(sprite, x, y, flip or false)
 end
 function animation.frame(resource, clip_name, index)
   local set = animation_sets[(resource or ""):gsub("\\\\", "/")]
@@ -76,10 +92,37 @@ function animation.frame(resource, clip_name, index)
   return { sprite = frame.sprite, x = frame.export_x, y = frame.export_y,
     width = frame.width, height = frame.height, offset_x = frame.offset_x,
     offset_y = frame.offset_y, frame_width = clip.frame_width,
-    frame_height = clip.frame_height, fps = clip.fps, loop = clip.loop, index = index }
+    frame_height = clip.frame_height, frame_count = clip.frame_count,
+    fps = clip.fps, loop = clip.loop, index = index }
 end
-local function setup_world(scene)
-  world.entities, world.maps, frame_scripts = scene.entities or {}, {}, {}
+local function clone_entity(entity)
+  local copy = {}
+  for key, value in pairs(entity) do copy[key] = value end
+  if type(entity.components) == "table" then
+    copy.components = {}
+    for _, component in ipairs(entity.components) do
+      local component_copy = {}
+      for key, value in pairs(component) do component_copy[key] = value end
+      if type(component_copy.script_factory) == "function" then
+        component_copy.script = component_copy.script_factory()
+      end
+      copy.components[#copy.components + 1] = component_copy
+    end
+  end
+  return copy
+end
+local function setup_world(scene, preserved_entities)
+  local entities = {}
+  for _, source_entity in ipairs(scene.entities or {}) do
+    local replaced = false
+    for _, kept in ipairs(preserved_entities or {}) do
+      if source_entity.id == kept.id or source_entity.name == kept.name then replaced = true; break end
+    end
+    if not replaced then entities[#entities + 1] = clone_entity(source_entity) end
+  end
+  for _, entity in ipairs(preserved_entities or {}) do entities[#entities + 1] = entity end
+  world.entities, world.maps, frame_scripts = entities, {}, {}
+  focused_ui_id = nil
   world.camera = nil
   camera_initialized = false
   camera_x, camera_y = 0, 0
@@ -160,7 +203,24 @@ function scene.change(path, data)
   local previous_scene = current_scene
   if entry_script and type(entry_script.on_scene_exit) == "function" then entry_script.on_scene_exit(path) end
   current_scene = path
-  setup_world(next_scene)
+  local preserved_entities, kept_ids = {}, {}
+  for _, entity in ipairs(world.entities or {}) do
+    if entity.persistent then kept_ids[entity.id] = true end
+  end
+  local changed = true
+  while changed do
+    changed = false
+    for _, entity in ipairs(world.entities or {}) do
+      if entity.parent and kept_ids[entity.parent] and not kept_ids[entity.id] then
+        kept_ids[entity.id], changed = true, true
+      end
+    end
+  end
+  for _, entity in ipairs(world.entities or {}) do
+    if kept_ids[entity.id] then preserved_entities[#preserved_entities + 1] = entity end
+  end
+  setup_world(next_scene, preserved_entities)
+  run_entity_ready_callbacks()
   transition_data = data
   if entry_script and type(entry_script.on_scene_enter) == "function" then entry_script.on_scene_enter(previous_scene, data) end
   return true
@@ -178,6 +238,19 @@ function world.find(name_or_id)
   end
   return nil
 end
+function ui.focus(target)
+  if target == nil then focused_ui_id = nil; return true end
+  if type(target) == "string" then target = world.find(target) end
+  if type(target) ~= "table" then return false end
+  for _, component in ipairs(target.components or {}) do
+    if component.type == "Botão UI" then focused_ui_id = target.id; return true end
+  end
+  return false
+end
+function ui.focused(target)
+  if type(target) == "string" then target = world.find(target) end
+  return type(target) == "table" and focused_ui_id ~= nil and target.id == focused_ui_id
+end
 function world.move(entity, x, y)
   if type(entity) == "string" then entity = world.find(entity) end
   if type(entity) ~= "table" or type(x) ~= "number" or type(y) ~= "number" then error("world.move espera entidade/nome e coordenadas x,y") end
@@ -190,9 +263,119 @@ function world.overlap(a, b)
   return (a.x or 0) < (b.x or 0) + (b.width or 0) and (b.x or 0) < (a.x or 0) + (a.width or 0)
     and (a.y or 0) < (b.y or 0) + (b.height or 0) and (b.y or 0) < (a.y or 0) + (a.height or 0)
 end
+local function has_area_component(entity)
+  for _, component in ipairs(entity.components or {}) do
+    if component.type == "Area2D" then return true end
+  end
+  return false
+end
+local function area_matches(value, wanted)
+  return wanted == nil or string.lower(tostring(value or "")) == string.lower(tostring(wanted))
+end
+function world.overlaps_area(entity, area_name)
+  if type(entity) == "string" then entity = world.find(entity) end
+  if type(entity) ~= "table" then return false end
+  local left, top = entity.x or 0, entity.y or 0
+  local width, height = entity.width or 0, entity.height or 0
+  if width <= 0 or height <= 0 then return false end
+  for _, map in ipairs(world.maps or {}) do
+    local meta = map.data and map.data.metadata
+    local tile_size = meta and meta.tile_size or 0
+    if tile_size > 0 and meta.width > 0 and meta.height > 0 then
+      local first_col = math.max(0, math.floor((left - (map.x or 0)) / tile_size))
+      local last_col = math.min(meta.width - 1, math.floor((left + width - 0.0001 - (map.x or 0)) / tile_size))
+      local first_row = math.max(0, math.floor((top - (map.y or 0)) / tile_size))
+      local last_row = math.min(meta.height - 1, math.floor((top + height - 0.0001 - (map.y or 0)) / tile_size))
+      for row = first_row, last_row do
+        for col = first_col, last_col do
+          local index = row * meta.width + col + 1
+          local value = map.data.areas[index]
+          if value ~= nil and area_matches(value, area_name) then return true end
+        end
+      end
+    end
+  end
+  for _, target in ipairs(world.entities or {}) do
+    if target ~= entity and has_area_component(target)
+      and (area_name == nil or target.name == area_name or target.id == area_name)
+      and world.overlap(entity, target) then return true end
+  end
+  return false
+end
 function world.solid_at(x, y)
   for _, map in ipairs(world.maps) do local index = map_cell(map, x, y); if index and map.data.collision[index] then return true end end
   return false
+end
+function world.solid_overlap(entity, x, y)
+  if type(entity) == "string" then entity = world.find(entity) end
+  if type(entity) ~= "table" then return false end
+  x, y = x == nil and (entity.x or 0) or x, y == nil and (entity.y or 0) or y
+  local collider = entity.collider or {}
+  local shape = string.lower(tostring(collider.shape or "rectangle"))
+  local offset_x, offset_y = collider.offset_x or 0, collider.offset_y or 0
+  local width = collider.width and collider.width > 0 and collider.width or entity.width or 0
+  local height = collider.height and collider.height > 0 and collider.height or entity.height or 0
+  local left, top, right, bottom, center_x, center_y, radius
+  if shape == "circle" then
+    radius = collider.radius and collider.radius > 0 and collider.radius or math.min(width, height) / 2
+    if radius <= 0 then return false end
+    center_x, center_y = x + offset_x + width / 2, y + offset_y + height / 2
+    left, top, right, bottom = center_x - radius, center_y - radius, center_x + radius, center_y + radius
+  else
+    if width <= 0 or height <= 0 then return false end
+    left, top, right, bottom = x + offset_x, y + offset_y, x + offset_x + width, y + offset_y + height
+  end
+  for _, map in ipairs(world.maps or {}) do
+    local meta = map.data and map.data.metadata
+    local tile_size = meta and meta.tile_size or 0
+    if tile_size > 0 and meta.width > 0 and meta.height > 0 then
+      local map_x, map_y = map.x or 0, map.y or 0
+      local first_col = math.max(0, math.floor((left - map_x) / tile_size))
+      local last_col = math.min(meta.width - 1, math.floor((right - 0.0001 - map_x) / tile_size))
+      local first_row = math.max(0, math.floor((top - map_y) / tile_size))
+      local last_row = math.min(meta.height - 1, math.floor((bottom - 0.0001 - map_y) / tile_size))
+      for row = first_row, last_row do
+        for col = first_col, last_col do
+          if map.data.collision[row * meta.width + col + 1] then
+            if shape ~= "circle" then return true end
+            local tile_left, tile_top = map_x + col * tile_size, map_y + row * tile_size
+            local closest_x = math.max(tile_left, math.min(center_x, tile_left + tile_size))
+            local closest_y = math.max(tile_top, math.min(center_y, tile_top + tile_size))
+            local dx, dy = center_x - closest_x, center_y - closest_y
+            if dx * dx + dy * dy < radius * radius then return true end
+          end
+        end
+      end
+    end
+  end
+  return false
+end
+function world.move_solid(entity, dx, dy)
+  if type(entity) == "string" then entity = world.find(entity) end
+  if type(entity) ~= "table" or type(dx) ~= "number" or type(dy) ~= "number"
+    or dx ~= dx or dy ~= dy or math.abs(dx) > 480 or math.abs(dy) > 480 then
+    error("world.move_solid espera entidade/nome e deslocamentos finitos entre -480 e 480 por quadro")
+  end
+  local start_x, start_y = entity.x or 0, entity.y or 0
+  local x, y, hit_x, hit_y = start_x, start_y, false, false
+  local function resolve_axis(delta, axis)
+    if delta == 0 then return end
+    local steps = math.max(1, math.ceil(math.abs(delta)))
+    local amount = delta / steps
+    for _ = 1, steps do
+      local next_x, next_y = x, y
+      if axis == "x" then next_x = x + amount else next_y = y + amount end
+      if world.solid_overlap(entity, next_x, next_y) then
+        if axis == "x" then hit_x = true else hit_y = true end
+        break
+      end
+      x, y = next_x, next_y
+    end
+  end
+  resolve_axis(dx, "x")
+  resolve_axis(dy, "y")
+  world.move(entity, x, y)
+  return x - start_x, y - start_y, hit_x, hit_y
 end
 function world.area_at(x, y, area_name)
   local wanted = string.lower(tostring(area_name or ""))
@@ -203,9 +386,6 @@ function world.area_at(x, y, area_name)
   return false
 end
 local function draw_scene()
-  local trace_frame = not diagnostic_draw_logged
-  diagnostic_map_calls, diagnostic_sprite_hits = 0, 0
-  if trace_frame then diagnostic_log("draw_scene begin entities=" .. tostring(#world.entities)) end
   for _, entity in ipairs(world.entities) do
     if entity.visible ~= false then
       -- Parallax is evaluated per entity by changing the hardware
@@ -213,14 +393,30 @@ local function draw_scene()
       -- ui.map/ui.spr already subtract the active camera.
       local parallax_x = tonumber(entity.parallax_x) or 1
       local parallax_y = tonumber(entity.parallax_y) or 1
-      ui.camera(math.floor(camera_x * parallax_x), math.floor(camera_y * parallax_y))
+      local draw_camera_x = math.floor(camera_x * parallax_x)
+      local draw_camera_y = math.floor(camera_y * parallax_y)
+      ui.camera(draw_camera_x, draw_camera_y)
       if entity.tilemap then
-        for _, layer in ipairs(entity.tilemap.layer_order or {}) do
-          local data = entity.tilemap[layer.name]
-          if data then
-            diagnostic_map_calls = diagnostic_map_calls + 1
-            if trace_frame then diagnostic_log("map call entity=" .. tostring(entity.name) .. " layer=" .. tostring(layer.name)) end
-            ui.map(data, entity.x or 0, entity.y or 0)
+        local tilemap = entity.tilemap
+        if tilemap.render_layers then
+          local origin_x, origin_y = entity.x or 0, entity.y or 0
+          for _, layer in ipairs(tilemap.render_layers) do
+            for _, chunk in ipairs(layer.chunks or {}) do
+              local left = origin_x + chunk.x - draw_camera_x
+              local top = origin_y + chunk.y - draw_camera_y
+              local right = left + chunk.width * tilemap.metadata.tile_size
+              local bottom = top + chunk.height * tilemap.metadata.tile_size
+              if right > 0 and bottom > 0 and left < 480 and top < 270 then
+                ui.map(chunk.data, origin_x + chunk.x, origin_y + chunk.y)
+              end
+            end
+          end
+        else
+          -- Keep projects published with the original flat map
+          -- shape readable by this runtime.
+          for _, layer in ipairs(tilemap.layer_order or {}) do
+            local data = tilemap[layer.name]
+            if data then ui.map(data, entity.x or 0, entity.y or 0) end
           end
         end
       end
@@ -246,8 +442,7 @@ local function draw_scene()
       -- owns its pose; drawing the default pose too duplicates it.
       if entity.sprite and not animated then
         local sprite = find_sprite(entity.sprite)
-        if trace_frame then diagnostic_log("sprite draw entity=" .. tostring(entity.name) .. " found=" .. tostring(sprite ~= nil)) end
-        if sprite then diagnostic_sprite_hits = diagnostic_sprite_hits + 1; ui.spr(sprite, entity.x or 0, entity.y or 0, false) end
+        if sprite then ui.spr(sprite, entity.x or 0, entity.y or 0, false) end
       elseif animated and not custom_animation_draw then
         -- Match the editor's static pose preview: when an entity
         -- has animation metadata but no Lua drawing script yet,
@@ -257,21 +452,35 @@ local function draw_scene()
         local clip = clip_name and animation_set.clips and animation_set.clips[clip_name]
         local frame = clip and clip.frames and clip.frames[1]
         local sprite = frame and find_sprite(frame.sprite)
-        if trace_frame then diagnostic_log("animation pose entity=" .. tostring(entity.name) .. " clip=" .. tostring(clip_name) .. " found=" .. tostring(sprite ~= nil)) end
         if sprite then
-          diagnostic_sprite_hits = diagnostic_sprite_hits + 1
           ui.spr(sprite, (entity.x or 0) + (frame.offset_x or 0),
             (entity.y or 0) + (frame.offset_y or 0), false)
         elseif entity.sprite then
           sprite = find_sprite(entity.sprite)
-          if sprite then diagnostic_sprite_hits = diagnostic_sprite_hits + 1; ui.spr(sprite, entity.x or 0, entity.y or 0, false) end
+          if sprite then ui.spr(sprite, entity.x or 0, entity.y or 0, false) end
+        end
+      end
+      -- UI components draw in screen coordinates. Their rendering
+      -- is automatic; button navigation/actions stay in user Lua.
+      for _, component in ipairs(entity.components or {}) do
+        if component.type == "Texto UI" then
+          ui.camera()
+          ui.print(component.text or "", entity.x or 0, entity.y or 0, 7)
+        elseif component.type == "Botão UI" then
+          local x, y = entity.x or 0, entity.y or 0
+          local w, h = entity.width or 1, entity.height or 1
+          local focused = entity.id == focused_ui_id
+          ui.camera()
+          ui.rectfill(x, y, x + w - 1, y + h - 1, 1)
+          ui.rect(x, y, x + w - 1, y + h - 1, 7)
+          if focused and w >= 4 and h >= 4 then ui.rect(x + 1, y + 1, x + w - 2, y + h - 2, 7) end
+          ui.print(component.text or "", x + 4, y + math.max(0, math.floor((h - 8) / 2)), 7)
         end
       end
     end
   end
   -- Leave the normal camera active for the next Lua/UI drawing calls.
   ui.camera(camera_x, camera_y)
-  if trace_frame then diagnostic_log("draw_scene end"); diagnostic_draw_logged = true end
 end
 local function draw_script_callbacks(frame)
   -- Scripts may split simulation and rendering into update/draw.
@@ -284,24 +493,31 @@ local function draw_script_callbacks(frame)
     end
   end
 end
+run_entity_ready_callbacks = function()
+  -- Run only after the world helpers exist, matching Preview.
+  -- Persistent entities keep their initialized state across rooms.
+  for _, behavior in ipairs(frame_scripts) do
+    local entity_ready = ready_scripts[behavior.entity]
+    if not entity_ready then entity_ready = {}; ready_scripts[behavior.entity] = entity_ready end
+    if not entity_ready[behavior.script] then
+      entity_ready[behavior.script] = true
+      if behavior.script and type(behavior.script.on_ready) == "function" then
+        behavior.script.on_ready(behavior.entity)
+      end
+    end
+  end
+end
 function Runtime.start(initial_scene, entry, initial_scene_path)
   entry_script = entry or {}
   current_scene = initial_scene_path
   setup_world(initial_scene)
-  diagnostic_log("runtime start scene=" .. tostring(current_scene) .. " entities=" .. tostring(#world.entities) .. " maps=" .. tostring(#world.maps))
-  for _, entity in ipairs(world.entities) do
-    if entity.sprite then
-      local sprite = find_sprite(entity.sprite)
-      diagnostic_log("sprite entity=" .. tostring(entity.name) .. " found=" .. tostring(sprite ~= nil) ..
-        " path=" .. tostring(entity.sprite) .. (sprite and (" size=" .. tostring(sprite.width) .. "x" .. tostring(sprite.height)) or ""))
-    end
-    if entity.tilemap then
-      diagnostic_log("tilemap entity=" .. tostring(entity.name) .. " layers=" .. tostring(#(entity.tilemap.layer_order or {})))
-    end
+  run_entity_ready_callbacks()
+  if entry_script and type(entry_script.on_ready) == "function" then entry_script.on_ready() end
+  if entry_script and type(entry_script.on_scene_enter) == "function" then
+    entry_script.on_scene_enter(nil, nil)
   end
 end
 function Runtime.update(frame)
-  if not diagnostic_frame_logged then diagnostic_log("first update frame=" .. tostring(frame)); diagnostic_frame_logged = true end
   camera_manual = false
   local drew_scene = false
   local native_cls = ui.cls
@@ -321,63 +537,6 @@ function Runtime.update(frame)
     draw_script_callbacks(frame)
   end)
   ui.cls = native_cls
-  if not ok then diagnostic_log("update erro: " .. tostring(err)); error(err) end
-end
-function Runtime.status()
-  return { draw = diagnostic_draw_logged, maps = diagnostic_map_calls, sprites = diagnostic_sprite_hits }
-end
-function Runtime.draw_sprite_probe()
-  ui.camera()
-  ui.cls(0)
-  local found, entities = 0, 0
-  for _, entity in ipairs(world.entities) do
-    if entity.visible ~= false then
-      local path = entity.sprite
-      local offset_x, offset_y = 0, 0
-      for _, component in ipairs(entity.components or {}) do
-        if component.type == "Animação" then
-          local set = component.animations
-          local clip_name = set and set.default_clip
-          local clip = clip_name and set.clips and set.clips[clip_name]
-          local frame = clip and clip.frames and clip.frames[1]
-          if frame then path, offset_x, offset_y = frame.sprite, frame.offset_x or 0, frame.offset_y or 0 end
-        end
-      end
-      if path then
-        entities = entities + 1
-        local sprite = find_sprite(path)
-        if sprite then
-          found = found + 1
-          ui.spr(sprite, (entity.x or 0) + offset_x, (entity.y or 0) + offset_y, false)
-        end
-      end
-    end
-  end
-  return { found = found, entities = entities }
-end
-function Runtime.draw_map_probe()
-  ui.camera()
-  ui.cls(0)
-  local maps, layers = 0, 0
-  for _, entity in ipairs(world.entities) do
-    if entity.visible ~= false and entity.tilemap then
-      maps = maps + 1
-      for _, layer in ipairs(entity.tilemap.layer_order or {}) do
-        local data = entity.tilemap[layer.name]
-        if data then
-          layers = layers + 1
-          ui.map(data, entity.x or 0, entity.y or 0)
-        end
-      end
-    end
-  end
-  return { maps = maps, layers = layers }
-end
-function Runtime.draw_scene_probe()
-  ui.camera()
-  ui.cls(0)
-  diagnostic_draw_logged = false
-  draw_scene()
-  return { maps = diagnostic_map_calls, sprites = diagnostic_sprite_hits }
+  if not ok then error(err) end
 end
 return Runtime

@@ -1,3 +1,4 @@
+return function()
 local update, draw, on_ready, on_scene_enter, on_scene_exit
 local velocidade_y = 0
 local velocidade_andar = 1.5
@@ -223,3 +224,4 @@ draw = function(frame, player)
     )
 end
 return { update = update, draw = draw, on_ready = on_ready, on_scene_enter = on_scene_enter, on_scene_exit = on_scene_exit }
+end
