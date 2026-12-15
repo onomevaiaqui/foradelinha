@@ -34,6 +34,37 @@ local animation_sets = {
 local scenes = {
   ["scenes/Main.scene.json"] = require("scn_main_e5d44358"),
 }
+local sprite_sizes = {
+  ["sprites/lx_3524e2a73b0a"] = { 15, 16 },
+  ["sprites/lx_638228889b85"] = { 14, 17 },
+  ["sprites/lx_0ce2e115b898"] = { 14, 16 },
+  ["sprites/lx_d9bb4ca7768e"] = { 15, 16 },
+  ["sprites/lx_f47503f2865e"] = { 15, 16 },
+  ["sprites/lx_dc8a71d87dee"] = { 14, 17 },
+  ["sprites/lx_227847d6446e"] = { 14, 16 },
+  ["sprites/lx_a67151272758"] = { 15, 16 },
+  ["sprites/lx_78fe4db393c1"] = { 15, 16 },
+  ["sprites/lx_04f0c4621cce"] = { 13, 15 },
+  ["sprites/lx_b3be80aa2b25"] = { 14, 16 },
+  ["sprites/lx_dddb4bd0e249"] = { 15, 16 },
+  ["sprites/lx_1e40583d5b02"] = { 14, 16 },
+  ["sprites/lx_b432831784e5"] = { 14, 17 },
+  ["sprites/lx_7f4d8f61a7ea"] = { 15, 15 },
+  ["sprites/lx_e3305a91f065"] = { 14, 16 },
+  ["sprites/lx_cd12460450db"] = { 14, 16 },
+  ["sprites/lx_89017c620eb9"] = { 15, 17 },
+  ["sprites/lx_507f8f6fa21f"] = { 13, 15 },
+  ["sprites/lx_cd0899ad9409"] = { 14, 15 },
+  ["sprites/lx_565204f1f188"] = { 15, 16 },
+  ["sprites/lx_bf973ce94fcc"] = { 14, 16 },
+  ["sprites/lx_bf92e5f1464f"] = { 14, 17 },
+  ["sprites/lx_d5a026eb1a9f"] = { 15, 16 },
+  ["sprites/lx_15c7dddd388e"] = { 14, 15 },
+  ["sprites/lx_1c019cc71f8e"] = { 15, 17 },
+  ["sprites/lx_55937a7ebfcf"] = { 32, 48 },
+  ["sprites/lx_121302fc7d6c"] = { 256, 144 },
+  ["sprites/lx_25f429ecdf25"] = { 256, 144 },
+}
 
 local function find_sprite(path)
   local value = Sprites
@@ -71,7 +102,11 @@ ui.sprite_region = function(path, sx, sy, sw, sh, x, y, w, h, flip)
   -- source rectangles and scaling exist in Preview, not on device.
   -- Animation exports are already one cropped PNG per pose, so
   -- their valid calls have a full-image source rectangle here.
-  local source_width, source_height = tonumber(sprite.width), tonumber(sprite.height)
+  -- Lupi sprite handles do not expose width or height. The exporter
+  -- records the dimensions of the PNG actually written to the package.
+  local key = (path or ""):gsub("\\\\", "/")
+  local size = sprite_sizes[key]
+  local source_width, source_height = size and size[1], size and size[2]
   if not source_width or not source_height then
     error("ui.sprite_region: dimensoes do sprite indisponiveis: " .. tostring(path))
   end
